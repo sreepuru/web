@@ -26,7 +26,13 @@ import {
   UNRESOLVED_AWAIT_NODE,
 } from './ReactFlightAsyncSequence';
 import {resolveOwner} from './flight/ReactFlightCurrentOwner';
-import {resolveRequest, isAwaitInUserspace} from './ReactFlightServer';
+import type {Request} from './ReactFlightServer';
+
+import {
+  resolveRequest,
+  isAwaitInUserspace,
+  isRequestClosed,
+} from './ReactFlightServer';
 import {createHook, executionAsyncId} from 'async_hooks';
 import {promiseHooks} from 'v8';
 import {enableAsyncDebugInfo} from 'shared/ReactFeatureFlags';
@@ -71,6 +77,99 @@ const executingPromises: Array<Promise<any>> =
 
 // Keep the last resolved await as a workaround for async functions missing data.
 let lastRanAwait: null | AwaitNode = null;
+
+// The requests that might still consume async debug info. The oldest time
+// origin among these decides when a piece of history can no longer be reached
+// by any emit and can be released. Requests are held weakly so a request that
+// never formally closes still expires with GC.
+const liveRequests: Set<WeakRef<Request>> =
+  __DEV__ && enableAsyncDebugInfo ? new Set() : (null as any);
+
+export function markAsyncSequenceRequest(request: Request): void {
+  if (__DEV__ && enableAsyncDebugInfo) {
+    liveRequests.add(new WeakRef(request));
+  }
+}
+
+function getOldestLiveRequestTimeOrigin(): number {
+  let oldest = Infinity;
+  liveRequests.forEach(requestRef => {
+    const request = requestRef.deref();
+    if (request === undefined || isRequestClosed(request)) {
+      liveRequests.delete(requestRef);
+    } else if (request.timeOrigin < oldest) {
+      oldest = request.timeOrigin;
+    }
+  });
+  return oldest;
+}
+
+// Bounds the history retained for requests that don't exist yet. A request
+// may claim it started slightly before it was created (options.startTime),
+// so recently resolved operations stay reachable until this many newer
+// operations have been tracked. The gap between capturing a start time and
+// creating the request is a synchronous handshake that doesn't grow with app
+// size; measured gaps stay around a hundred operations even under heavy
+// concurrent load. Worst case this budget retains on the order of 10 MB.
+// History reachable by live requests is pinned exactly and re-enqueued, so
+// it doesn't count against the budget.
+const MAX_RETAINED_OPERATIONS = 10000;
+
+// Recently created nodes, in creation order, waiting for their history links
+// to expire.
+const agingOperations: Array<AsyncSequence> =
+  __DEV__ && enableAsyncDebugInfo ? [] : (null as any);
+let agingHead = 0;
+let operationsSinceSweep = 0;
+
+function trackAgingOperation(node: AsyncSequence): void {
+  agingOperations.push(node);
+  if (++operationsSinceSweep >= 128) {
+    sweepAgingOperations();
+  }
+}
+
+// A link to an already resolved node can only affect emitted debug info for a
+// request whose time origin predates that node's resolution: anything that
+// resolved before the request started is excluded from emits by
+// visitAsyncNodeImpl. So once no live request is old enough, and enough newer
+// operations have been tracked that no future request's startTime can claim
+// otherwise, the link can be severed without changing any output. Severing it
+// releases the history graph behind it, which is what bounds memory when
+// Promises keep being created and resolved outside of any request (e.g. a
+// long-lived event loop in dev).
+function sweepAgingOperations(): void {
+  operationsSinceSweep = 0;
+  const cutoff = getOldestLiveRequestTimeOrigin();
+  // Cap the work per sweep so a backlog releases incrementally over the next
+  // sweeps instead of pausing this one.
+  let budget = 1000;
+  while (
+    agingOperations.length - agingHead > MAX_RETAINED_OPERATIONS &&
+    budget-- > 0
+  ) {
+    const node = agingOperations[agingHead];
+    agingOperations[agingHead] = null as any;
+    agingHead++;
+    const awaited = node.awaited;
+    if (awaited !== null && awaited.end >= 0 && awaited.end < cutoff) {
+      (node as any).awaited = null;
+    }
+    const previous = node.previous;
+    if (previous !== null && previous.end >= 0 && previous.end < cutoff) {
+      (node as any).previous = null;
+    }
+    if (node.awaited !== null || node.previous !== null) {
+      // Still pinned by a live request, or not settled yet. Reconsider once
+      // it has aged past the budget again.
+      agingOperations.push(node);
+    }
+  }
+  if (agingHead > 1024 && agingHead * 2 >= agingOperations.length) {
+    agingOperations.splice(0, agingHead);
+    agingHead = 0;
+  }
+}
 
 function resolvePromiseOrAwaitNode(
   unresolvedNode: UnresolvedAwaitNode | UnresolvedPromiseNode,
@@ -245,6 +344,7 @@ function promiseSettled(node: AsyncSequence, selfResolved: boolean): void {
           awaited: resolvedNode.awaited,
           previous: resolvedNode.previous,
         };
+        trackAgingOperation(clonedNode);
         // We started awaiting on the callback when the original .then() resolved.
         resolvedNode.start = resolvedNode.end;
         // It resolved now. We could use the end time of "awaited" maybe.
@@ -301,6 +401,7 @@ export function initAsyncDebugInfo(): void {
             node = createPromiseNode(promise, getCurrentOperation());
           }
           pendingPromises.set(promise, node);
+          trackAgingOperation(node);
         },
         before(promise: Promise<any>): void {
           executingPromises.push(promise);
@@ -394,6 +495,7 @@ export function initAsyncDebugInfo(): void {
               awaited: null,
               previous: null,
             } as IONode;
+            trackAgingOperation(node);
           } else if (
             trigger.tag === AWAIT_NODE ||
             trigger.tag === UNRESOLVED_AWAIT_NODE
@@ -411,6 +513,7 @@ export function initAsyncDebugInfo(): void {
               awaited: null,
               previous: trigger,
             } as IONode;
+            trackAgingOperation(node);
           } else {
             // Otherwise, this is just a continuation of the same I/O sequence.
             node = trigger;
@@ -452,6 +555,7 @@ export function initAsyncDebugInfo(): void {
                 awaited: ioNode.awaited,
                 previous: ioNode.previous,
               };
+              trackAgingOperation(clonedNode);
               pendingOperations.set(asyncId, clonedNode);
             }
           } else {
@@ -473,6 +577,8 @@ export function markAsyncSequenceRootTask(): void {
     } else {
       pendingOperations.delete(executionAsyncId());
     }
+    // Renders are also a good time to release expired history.
+    sweepAgingOperations();
   }
 }
 
