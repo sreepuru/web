@@ -8,7 +8,15 @@
  */
 
 import * as React from 'react';
-import {forwardRef, useCallback, useContext, useMemo, useState} from 'react';
+import {
+  forwardRef,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import AutoSizer from 'react-virtualized-auto-sizer';
 import {FixedSizeList} from 'react-window';
 import {ProfilerContext} from './ProfilerContext';
@@ -176,6 +184,20 @@ function CommitFlamegraph({chartData, commitTree, height, width}: Props) {
     [hoveredFiberData],
   );
 
+  // Scroll the selected fiber's row into view when the selection changes
+  // (e.g. when navigating between search results). We use an effect because the
+  // selection is driven externally — via search navigation in ProfilerContext
+  // or a node click — and selectedChartNodeIndex is a derived value here, not
+  // something a local event handler sets; so we synchronize the imperative
+  // scroll with it. selectedChartNodeIndex falls back to 0 when nothing is
+  // selected, hence the selectedFiberID guard to avoid scrolling on deselect.
+  const listRef = useRef<FixedSizeList | null>(null);
+  useEffect(() => {
+    if (selectedFiberID !== null && listRef.current !== null) {
+      listRef.current.scrollToItem(selectedChartNodeIndex, 'smart');
+    }
+  }, [selectedFiberID, selectedChartNodeIndex]);
+
   return (
     <Tooltip label={tooltipLabel}>
       <FixedSizeList
@@ -184,6 +206,7 @@ function CommitFlamegraph({chartData, commitTree, height, width}: Props) {
         itemCount={chartData.depth}
         itemData={itemData}
         itemSize={lineHeight}
+        ref={listRef}
         width={width}>
         {CommitFlamegraphListItem}
       </FixedSizeList>
